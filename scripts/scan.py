@@ -4,6 +4,7 @@
   scan.py <project>          one project
   scan.py <folder> --all     every project directly inside a folder
   --json                     machine-readable output
+  --mine                     the person's own projects: also ask git about unsaved work and online copies
 
 Standard library only. No network. Writes nothing. Never opens .env or key files.
 """
@@ -106,7 +107,7 @@ def list_files(root):
     return files, nested, newest, odd, False
 
 
-def scan(root):
+def scan(root, mine=False):
     root = os.path.abspath(root)
     files, nested, newest, odd, cut = list_files(root)
     _, folders, top = next(walk(root), (root, [], []))
@@ -131,7 +132,7 @@ def scan(root):
 
     # Version history. A folder merely inside someone else's repository does not count as its own.
     g = {"own": os.path.lexists(os.path.join(root, ".git"))}
-    if g["own"]:
+    if g["own"] and mine:
         remotes = git(root, "remote", "-v")
         dirty = git(root, "status", "--porcelain", "--ignore-submodules=all")
         g["remote"] = None if remotes is None else bool(remotes)
@@ -141,7 +142,8 @@ def scan(root):
         g["unpushed"] = len(ahead.splitlines()) if ahead is not None else None
         trees = git(root, "worktree", "list", "--porcelain") or ""
         g["worktrees"] = max(0, trees.count("worktree ") - 1)
-    tracked = (git(root, "ls-files") or "").splitlines() if g["own"] else []
+    listed = git(root, "ls-files") if g["own"] and mine else None
+    tracked = (listed or "").splitlines()
     secrets = [f for f in tracked if SECRET.match(os.path.basename(f)) and not SAFE_NAME.search(f)]
 
     # One-off jobs with a handful of files do not need a status note.
@@ -158,7 +160,8 @@ def scan(root):
          "small project, not needed" if small and not status else
          (f"{status[0]}, {max(0, status_age or 0)} days behind the newest file" if status else "none")),
         ("Top folder is not a pile", 1, int(len(loose) <= 15), f"{len(loose)} loose files"),
-        ("No key files in version history", 1, int(not secrets), ", ".join(secrets[:4]) or "none by name"),
+        ("No key files in version history", 1, int(not secrets and (listed is not None or not g["own"])),
+         ", ".join(secrets[:4]) or ("not checked" if g["own"] and listed is None else "none by name")),
     ]
     extra = []
     if nested:
@@ -182,6 +185,8 @@ def scan(root):
 def copy_line(g):
     if not g["own"]:
         return "NO version history"
+    if "remote" not in g:
+        return "not checked; add --mine if this project is the person's own"
     if g["remote"] is None or g["uncommitted"] is None:
         return "git not read (error, or settings not known to be safe)"
     parts = ["has a remote" if g["remote"] else "NO remote copy"]
@@ -199,6 +204,7 @@ def main():
     ap.add_argument("path")
     ap.add_argument("--all", action="store_true", help="scan every project directly inside PATH")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--mine", action="store_true", help="these are the person's own projects, so git may be used")
     a = ap.parse_args()
     if not os.path.isdir(a.path):
         sys.exit(f"Not a folder: {a.path}")
@@ -206,7 +212,7 @@ def main():
     if a.all:
         roots = [e.path for e in sorted(os.scandir(a.path), key=lambda e: e.name.lower())
                  if e.is_dir(follow_symlinks=False) and not is_link(e.path) and not e.name.startswith((".", "_"))]
-    results = [scan(r) for r in roots]
+    results = [scan(r, a.mine) for r in roots]
     if a.json:
         print(json.dumps(results, indent=1, ensure_ascii=False))
         return

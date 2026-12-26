@@ -54,6 +54,8 @@ def resolve(root, path):
                 return None
             done.pop()
             continue
+        if os.name == "nt" and ":" in part:  # a drive or a hidden stream, not a name
+            return None
         here = os.path.join(root, *done, part)
         if not is_link(here):
             done.append(part)
@@ -141,12 +143,14 @@ def find_git(root):
     return None
 
 
-def _first_line(path):
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            return f.readline(4096).strip()
-    except OSError:
-        return ""
+def _pointer(path, prefix=""):
+    """The one path a git pointer file holds, or None if it is anything but one ordinary line."""
+    with open(path, "rb") as f:
+        data = f.read(4097)
+    text = data.decode("utf-8", "replace").rstrip("\r\n")
+    if len(data) > 4096 or re.search(r"[\0\r\n\ufffd]", text) or not text.startswith(prefix):
+        return None
+    return text[len(prefix):].strip() or None
 
 
 def _plain(path):
@@ -166,21 +170,19 @@ def _plain(path):
 
 
 def _entries(top):
-    """(folder, name, is a folder, is a link) for everything under top. Links are not followed."""
+    """(folder, name, is a folder, is a link) for everything under top. Links are not followed.
+    Raises OSError if any folder cannot be listed, because what is in it is then unknown."""
     todo = [top]
     while todo:
         here = todo.pop()
-        try:
-            with os.scandir(here) as found:
-                for e in found:
-                    link = e.is_symlink() or (os.name == "nt" and
-                                              e.stat(follow_symlinks=False).st_reparse_tag == 0xA0000003)
-                    folder = not link and e.is_dir(follow_symlinks=False)
-                    if folder:
-                        todo.append(e.path)
-                    yield here, e.name, folder, link
-        except OSError:
-            continue
+        with os.scandir(here) as found:
+            for e in found:
+                link = e.is_symlink() or (os.name == "nt" and
+                                          e.stat(follow_symlinks=False).st_reparse_tag == 0xA0000003)
+                folder = not link and e.is_dir(follow_symlinks=False)
+                if folder:
+                    todo.append(e.path)
+                yield here, e.name, folder, link
 
 
 def _plain_repo(folder, seen):
@@ -191,44 +193,46 @@ def _plain_repo(folder, seen):
     if os.path.normcase(folder) in seen:
         return True
     seen.add(os.path.normcase(folder))
-    for here, name, _, link in _entries(folder):
-        if link:
+    for here, name, is_folder, link in _entries(folder):
+        low = name.lower()
+        if link or (low in ("alternates", "http-alternates") and os.path.basename(here).lower() == "info"):
             return False
-        if name == "alternates" and os.path.basename(here) == "info":
-            return False
-        if name in ("commondir", "gitdir"):
-            target = _first_line(os.path.join(here, name))
-            if is_network(target) or not _plain(os.path.join(here, target)):
+        if low in ("commondir", "gitdir") and not is_folder:
+            target = _pointer(os.path.join(here, name))
+            if not target or is_network(target) or not _plain(os.path.join(here, target)):
                 return False
-            if name == "commondir" and not _plain_repo(os.path.join(here, target), seen):
+            if low == "commondir" and not _plain_repo(os.path.join(here, target), seen):
                 return False
     return True
 
 
 @functools.lru_cache(maxsize=None)
 def _local_repo(root):
-    """Git also looks into repositories nested in the project, so every .git in it is checked, not only the first."""
+    """Git also looks into repositories nested in the project, so every .git in it is checked, not only the first.
+    Anything unreadable or unusual counts as unsafe."""
     seen = set()
-    for here, name, folder, link in _entries(os.path.abspath(root)):
-        if name.lower() != ".git":
-            continue
-        path = os.path.join(here, name)
-        if link:
-            return False
-        if not folder:  # a one-line file naming the real folder
-            line = _first_line(path)
-            if not line.startswith("gitdir:"):
+    try:
+        for here, name, folder, link in _entries(os.path.abspath(root)):
+            if name.lower() != ".git":
+                continue
+            path = os.path.join(here, name)
+            if link:
                 return False
-            if is_network(line[7:].strip()):
+            if not folder:  # a one-line file naming the real folder
+                target = _pointer(path, "gitdir:")
+                if not target or is_network(target):
+                    return False
+                path = os.path.join(here, target)
+            if not _plain_repo(path, seen):
                 return False
-            path = os.path.join(here, line[7:].strip())
-        if not _plain_repo(path, seen):
-            return False
+    except OSError:
+        return False
     return True
 
 
 def git(root, *args):
-    """Run a read-only git command, or return None. A repository's settings can name programs for git to run,
+    """Run a read-only git command, or return None. Callers only use this when the person said the project is their
+    own (--mine); the checks here are a second layer. A repository's settings can name programs for git to run,
     so they are listed first (which runs nothing), and git is not used if any is not known to be harmless."""
     exe = find_git(root)
     if not exe or is_network(os.path.abspath(root)) or not _local_repo(root):

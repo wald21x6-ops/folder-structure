@@ -53,7 +53,7 @@ class T(unittest.TestCase):
         return p
 
     def code(self, p):
-        rc, out = self.run_(MOVE, "check", p)
+        rc, out = self.run_(MOVE, "check", p, "--mine")
         self.assertEqual(rc, 0, out)
         return re.search(r"yes: (\w+)", out).group(1), out
 
@@ -119,7 +119,7 @@ class T(unittest.TestCase):
         self.put("AGENTS.md", "`notes.md` `a/one.txt` `a` `api/gone.js`")
         self.put("CLAUDE.md", "@AGENTS.md")
         now = self.snap()
-        rc, out = self.run_(SCAN, self.root, "--json")
+        rc, out = self.run_(SCAN, self.root, "--json", "--mine")
         self.assertEqual(rc, 0, out)
         r = json.loads(out)[0]
         self.assertEqual(r["checks"][3]["detail"], "api/gone.js")
@@ -146,7 +146,7 @@ class T(unittest.TestCase):
                                stdin=subprocess.DEVNULL, timeout=20)
                 self.assertTrue(os.path.exists(flag), "the trap itself does not work, so this proves nothing")
                 os.remove(flag)
-                rc, out = self.run_(SCAN, self.root)
+                rc, out = self.run_(SCAN, self.root, "--mine")
                 self.assertEqual(rc, 0, out)
                 self.assertIn("git not read", out)
                 self.code(self.plan([("notes.md", "n2.md")]))
@@ -197,7 +197,7 @@ class T(unittest.TestCase):
         self.put("AGENTS.md", "@.env\n@x.key")
         self.put(".env", "`a/leak.js`")
         self.put("x.key", "`a/leak2.js`")
-        self.assertNotIn("leak", self.run_(SCAN, self.root)[1])
+        self.assertNotIn("leak", self.run_(SCAN, self.root, "--mine")[1])
 
     def test_links_out_of_the_project_are_not_read(self):
         outside, link = os.path.join(self.t.name, "outside"), os.path.join(self.root, "link")
@@ -211,7 +211,7 @@ class T(unittest.TestCase):
             os.symlink(outside, link)
         self.assertTrue(os.path.isfile(os.path.join(link, "x.md")))
         self.put("AGENTS.md", "@link/x.md")
-        self.assertNotIn("leak", self.run_(SCAN, self.root)[1])
+        self.assertNotIn("leak", self.run_(SCAN, self.root, "--mine")[1])
         self.assertNotIn("leak", self.code(self.plan([("notes.md", "n2.md")]))[1])
         edit = self.plan([], [{"file": "link/x.md", "old": "notes", "new": "z"}])
         self.assertNotEqual(self.run_(MOVE, "check", edit)[0], 0)
@@ -281,7 +281,9 @@ class T(unittest.TestCase):
         net = "//192.0.2.1/share"
         self.git_("init", "-q")
         cases = [(".git/worktrees/w/gitdir", net + "/.git"), (".git/commondir", net), ("sub/.git", "gitdir: " + net),
-                 ("sub/.git/commondir", net), ("sub/.git/worktrees/w/gitdir", net)]
+                 ("sub/.git/commondir", net), ("sub/.git/worktrees/w/gitdir", net),
+                 ("sub/.git/Commondir", net), ("sub/.git/objects/Info/Alternates", net),
+                 (".git/commondir", "." + "/" * 5000 + net), (".git/commondir", ".\n" + net), (".git/commondir", ".\0")]
         real = subprocess.run
         for rel, text in cases:
             safety._local_repo.cache_clear()
@@ -306,6 +308,39 @@ class T(unittest.TestCase):
         safety._local_repo.cache_clear()
         self.assertIsNone(safety.git(self.root, "status"))
         os.rmdir(link) if os.name == "nt" else os.remove(link)
+
+    def test_git_is_never_started_unless_the_person_says_it_is_theirs(self):
+        self.git_("init", "-q")
+        sys.argv, saved = ["x"], sys.argv
+        import move, scan
+        try:
+            with mock.patch.object(safety.subprocess, "run", side_effect=AssertionError("git started")), \
+                    mock.patch("builtins.print"):
+                r = scan.scan(self.root)
+                move.check(self.root, [{"from": "notes.md", "to": "docs/n.md"}], [])
+        finally:
+            sys.argv = saved
+        self.assertIn("not checked", scan.copy_line(r["git"]))
+        self.assertIn("not checked", r["checks"][-1]["detail"])
+        self.assertIsNotNone(scan.scan(self.root, True)["git"]["uncommitted"])
+
+    def test_unreadable_folder_means_git_is_not_used(self):
+        self.git_("init", "-q")
+        real, bad = os.scandir, os.path.join(os.path.abspath(self.root), ".git", "objects")
+
+        def scandir(p):
+            if os.path.normcase(p) == os.path.normcase(bad):
+                raise PermissionError(p)
+            return real(p)
+        with mock.patch.object(safety.os, "scandir", scandir):
+            self.assertIsNone(safety.git(self.root, "status"))
+
+    def test_drive_letters_inside_a_path_are_refused(self):
+        for rel in ("a/D:x", "a/C:/x", "a/one.txt:hidden"):
+            real = safety.resolve(self.root, rel)
+            self.assertTrue(real is None or real.startswith(os.path.abspath(self.root) + os.sep), rel)
+            if os.name == "nt":
+                self.assertIsNone(real, rel)
 
 
 if __name__ == "__main__":

@@ -96,6 +96,6 @@ projects/
 └─ _archive/      finished or abandoned, still intact
 ```
 - Each project stands alone with its own start file and its own version history.
-- Do not keep a hand-written list of all projects. `scan.py --all` produces a true one on demand.
+- Do not keep a hand-written list of all projects. `scan.py --all --mine` produces a true one on demand.
 - Watch for twins: a copy with an odd name (`site%20copy`), an old name kept next to a new one, an extra git worktree
   already merged. Report them; the person decides.

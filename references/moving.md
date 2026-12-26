@@ -37,7 +37,7 @@ Search finds text mentions. These need thought, or a question to the owner:
 occurrence in that file changes; use enough text in `old` to hit only what you mean. Keep the plan file outside the project.
 
 ```
-python SK/scripts/move.py check plan.json
+python SK/scripts/move.py check plan.json --mine
 ```
 Fix every `BLOCKED` line. Each `MENTION` line (something names the old path) and each `INSIDE`
 line (a moved file uses a relative link that may now miss) needs an edit or a reason to leave it. Then show the person a table of old

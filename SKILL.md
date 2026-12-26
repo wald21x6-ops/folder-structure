@@ -32,6 +32,10 @@ python SK/scripts/scan.py "<project>"           one project
 python SK/scripts/scan.py "<folder>" --all      every project directly inside a folder
 ```
 
+Add `--mine` when the projects are the person's own; it lets the script ask git about unsaved work and online copies.
+Never add it for something downloaded or sent by someone else: a project's git settings can start programs. For the same
+reason, do not run git yourself in such a project.
+
 It scores each project out of 10 and separately reports whether a safe copy exists. The score covers what a script
 can prove. Then judge what it cannot:
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Move files from an approved plan, with undo. Never deletes, never overwrites.
 
-  move.py check plan.json                    read-only: problems, leftover mentions, approval code
+  move.py check plan.json [--mine]           read-only: problems, leftover mentions, approval code
   move.py apply plan.json --approve CODE     do it (CODE comes from check)
   move.py undo  undo.json                    put everything back
 
@@ -217,7 +217,7 @@ def relative_links(root, moves):
     return hits
 
 
-def check(root, moves, edits):
+def check(root, moves, edits, mine=False):
     bad = problems(root, moves, edits)
     for b in bad:
         print(f"BLOCKED  {b}")
@@ -238,8 +238,10 @@ def check(root, moves, edits):
         print(f"INSIDE   {rel}:{i}  {line}")
     if len(links) > 200:
         print(f"INSIDE   ...and {len(links) - 200} more")
-    dirty = git(root, "status", "--porcelain", "--ignore-submodules=all")
-    if dirty is None:
+    dirty = git(root, "status", "--porcelain", "--ignore-submodules=all") if mine else None
+    if not mine:
+        print("NOTE     unsaved git changes not checked; add --mine if this project is the person's own")
+    elif dirty is None:
         print("NOTE     no readable git history here; the undo file is the only way back")
     elif dirty:
         print(f"NOTE     {len(dirty.splitlines())} uncommitted changes; find out whose before applying")
@@ -351,12 +353,13 @@ def main():
     ap.add_argument("action", choices=["check", "apply", "undo"])
     ap.add_argument("file")
     ap.add_argument("--approve", default="")
+    ap.add_argument("--mine", action="store_true", help="the person's own project, so git may be used")
     a = ap.parse_args()
     if a.action == "undo":
         return undo(a.file)
     root, moves, edits = load(a.file)
     if a.action == "check":
-        check(root, moves, edits)
+        check(root, moves, edits, a.mine)
     else:
         apply(root, moves, edits, a.approve)
 
