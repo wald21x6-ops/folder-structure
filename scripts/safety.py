@@ -150,7 +150,8 @@ def _pointer(path, prefix=""):
     text = data.decode("utf-8", "replace").rstrip("\r\n")
     if len(data) > 4096 or re.search(r"[\0\r\n\ufffd]", text) or not text.startswith(prefix):
         return None
-    return text[len(prefix):].strip() or None
+    target = text[len(prefix):]
+    return target if target and target == target.strip() else None  # git keeps extra spaces as part of the name
 
 
 def _plain(path):
@@ -219,7 +220,7 @@ def _local_repo(root):
             if link:
                 return False
             if not folder:  # a one-line file naming the real folder
-                target = _pointer(path, "gitdir:")
+                target = _pointer(path, "gitdir: ")
                 if not target or is_network(target):
                     return False
                 path = os.path.join(here, target)
