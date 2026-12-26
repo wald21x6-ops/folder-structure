@@ -283,7 +283,8 @@ class T(unittest.TestCase):
         cases = [(".git/worktrees/w/gitdir", net + "/.git"), (".git/commondir", net), ("sub/.git", "gitdir: " + net),
                  ("sub/.git/commondir", net), ("sub/.git/worktrees/w/gitdir", net),
                  ("sub/.git/Commondir", net), ("sub/.git/objects/Info/Alternates", net),
-                 (".git/commondir", "." + "/" * 5000 + net), (".git/commondir", ".\n" + net), (".git/commondir", ".\0")]
+                 (".git/commondir", "." + "/" * 5000 + net), (".git/commondir", ".\n" + net), (".git/commondir", ".\0"), (".git/commondir", " ."),
+                 ("sub/.git", "gitdir:  ../.git"), ("sub/.git", "gitdir:../.git")]
         real = subprocess.run
         for rel, text in cases:
             safety._local_repo.cache_clear()
