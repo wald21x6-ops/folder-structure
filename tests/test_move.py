@@ -1,9 +1,12 @@
 """python tests/test_move.py   Runs move.py and scan.py on throwaway folders."""
 import json, os, re, subprocess, sys, tempfile, unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MOVE = os.path.join(HERE, "..", "scripts", "move.py")
 SCAN = os.path.join(HERE, "..", "scripts", "scan.py")
+sys.path.insert(0, os.path.join(HERE, "..", "scripts"))
+import safety
 
 
 class T(unittest.TestCase):
@@ -148,6 +151,44 @@ class T(unittest.TestCase):
                 self.code(self.plan([("notes.md", "n2.md")]))
                 self.assertFalse(os.path.exists(flag))
                 self.git_("config", "--unset", setting)
+
+    def test_git_is_not_used_when_a_setting_is_not_known_to_be_harmless(self):
+        self.git_("init", "-q")
+        self.git_("config", "remote.origin.url", "https://example.com/x")
+        self.git_("config", "branch.main.remote", "origin")
+        self.assertIsNotNone(safety.git(self.root, "status", "--porcelain"))
+        config = os.path.join(self.root, ".git", "config")
+        with open(config, encoding="utf-8") as f:
+            clean = f.read()
+        for name in ("lfs.fetchexclude", "extensions.partialClone", "remote.origin.promisor", "core.sshCommand",
+                     "remote.origin.uploadpack", "core.gitProxy", "include.path", "core.worktree", "diff.x.textconv"):
+            self.git_("config", name, "x")
+            with mock.patch.object(safety.subprocess, "run", wraps=subprocess.run) as run:
+                self.assertIsNone(safety.git(self.root, "status"), name)
+                self.assertTrue(all("status" not in c.args[0] for c in run.call_args_list), name)
+            with open(config, "w", encoding="utf-8") as f:
+                f.write(clean)
+            self.assertIsNotNone(safety.git(self.root, "status", "--porcelain"))
+        self.put(".git/objects/info/alternates", "//192.0.2.1/share")
+        self.assertIsNone(safety.git(self.root, "status"))
+
+    def test_network_paths_are_refused_without_touching_the_disk(self):
+        boom = mock.Mock(side_effect=AssertionError("touched the disk"))
+        with mock.patch.multiple(safety.os, lstat=boom, readlink=boom), \
+                mock.patch.multiple(safety.os.path, isfile=boom, realpath=boom, islink=boom):
+            for ref in ("//192.0.2.1/s/x.md", "\\\\192.0.2.1\\s\\x.md", "../x.md", "/x.md"):
+                self.assertFalse(safety.readable(self.root, os.path.join(self.root, ref)), ref)
+        self.put(".git", "gitdir: //192.0.2.1/s")
+        with mock.patch.object(safety.subprocess, "run", boom):
+            self.assertIsNone(safety.git(self.root, "status"))
+
+    def test_git_planted_in_the_project_is_ignored(self):
+        name = "git.exe" if os.name == "nt" else "git"
+        self.put(name, "x")
+        os.chmod(os.path.join(self.root, name), 0o755)
+        with mock.patch.dict(os.environ, {"PATH": os.pathsep.join([self.root, ".", ""])}):
+            self.assertIsNone(safety.find_git(self.root))
+        self.assertTrue(os.path.isabs(safety.find_git(self.root)))
 
     def test_import_cannot_read_key_files(self):
         self.put("AGENTS.md", "@.env\n@x.key")

@@ -16,7 +16,7 @@ import re
 import sys
 import time
 
-from safety import bad_parts, contained, git, is_link, is_secret
+from safety import bad_parts, contained, git, is_link, is_secret, walk
 
 SKIP = {".git", "node_modules", ".next", "dist", "build", "__pycache__", ".venv", "venv", ".npm-cache"}
 STORE = os.path.join(os.path.expanduser("~"), ".folder-structure", "undo")
@@ -85,12 +85,10 @@ def code(root, moves, edits):
         if src and os.path.lexists(src):
             st = os.lstat(src)
             state.append([m["from"], st.st_size, st.st_mtime_ns])
-            for h, ds, ns in os.walk(src):
-                ds.sort()
-                for n in sorted(ns) + [d for d in ds if is_link(os.path.join(h, d))]:
+            for h, _, ns in walk(src) if not is_link(src) else ():
+                for n in ns:
                     st = os.lstat(os.path.join(h, n))
                     state.append([os.path.relpath(os.path.join(h, n), root), st.st_size, st.st_mtime_ns])
-                ds[:] = [d for d in ds if not is_link(os.path.join(h, d))]
     return sha(json.dumps([root, moves, edits, state], sort_keys=True).encode())[:12]
 
 
@@ -168,8 +166,7 @@ def mentions(root, moves):
         needles.append((old, {old.encode(), old.replace("/", "\\").encode(), old.replace(" ", "%20").encode(),
                               os.path.basename(old).encode()}))
     hits = []
-    for here, dirs, names in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in SKIP and not is_link(os.path.join(here, d))]
+    for here, dirs, names in walk(root, SKIP):
         for n in names:
             path = os.path.join(here, n)
             if is_link(path) or is_secret(path):
@@ -198,8 +195,7 @@ def relative_links(root, moves):
         if os.path.isfile(src) and key(os.path.dirname(src)) != key(os.path.dirname(dst)):
             found = [(src, rb"[\"'(`]\.\.?/")]
         elif os.path.isdir(src):  # links between files inside the folder survive; ones leaving it may not
-            found = [(os.path.join(h, n), rb"[\"'(`]\.\./") for h, d, ns in os.walk(src) for n in ns
-                     if contained(root, h) and not SKIP & set(h.replace("\\", "/").split("/"))]
+            found = [(os.path.join(h, n), rb"[\"'(`]\.\./") for h, _, ns in walk(src, SKIP) for n in ns]
         else:
             continue
         for path, pattern in found:

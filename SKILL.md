@@ -57,11 +57,13 @@ every layout problem. Do not push, publish or create a remote unless the person 
 5. Add `.gitignore` before the first commit, covering `.env*` and private notes.
 6. Run Check on the result.
 
+Another skill or tool already keeps the project's notes (`.builder/`, `context/`)? Point the start file at them (rule 10).
+
 ## Reorganise
 
 Follow [references/moving.md](references/moving.md); moving files is where real damage happens. In short:
 
-1. Check. Get a restore point.
+1. Check. Get a restore point. For a website, first list which paths are public addresses; those stay put.
 2. Sort files into: start files, current notes, source work, finished output, reference, dead.
 3. Write the plan as JSON and run `move.py check`. It lists everything that still mentions an old path.
 4. Show the person old path, new path and why. **Wait for a yes to that plan.** "Tidy it up" is a request for a plan,

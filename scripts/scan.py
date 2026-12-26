@@ -15,7 +15,7 @@ import sys
 import time
 from collections import Counter
 
-from safety import SECRET, git, is_link, readable
+from safety import SECRET, contained, git, is_link, readable, walk
 
 START = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", ".claude/CLAUDE.md", "SKILL.md"]
 STATUS = {"current.md", "status.md", "hot.md", "handoff.md", "state.md", "start_here.md"}
@@ -70,7 +70,7 @@ def path_mentions(root, text, files):
         if (not raw or raw.startswith(("http", "mailto:", "/", "~", "@", "-", "$", "#", "../"))
                 or re.match(r"^[A-Za-z]:", raw) or re.search(r"[<>{}*|=;,()\"']|\.\.\.|YYYY", raw)):
             continue
-        if os.path.exists(os.path.join(root, raw)):
+        if contained(root, raw) and os.path.exists(os.path.join(root, raw)):
             good.add(raw.rstrip("/"))
         elif f"/{raw.rstrip('/')}" + ("/" if raw.endswith("/") else "\n") in everything:
             continue  # real, but written relative to a subfolder
@@ -80,18 +80,17 @@ def path_mentions(root, text, files):
             bad.add(raw)
     # Paths also get written without backticks: "read docs/current.md first".
     for raw in re.findall(r"(?<![\w/.`(-])((?:[\w-]+/)*[\w-]+\.[a-z]{1,5})\b", text):
-        if os.path.isfile(os.path.join(root, raw)):
+        if contained(root, raw) and os.path.isfile(os.path.join(root, raw)):
             good.add(raw)
     return good, bad
 
 
-def walk(root):
+def list_files(root):
     files, nested, newest, odd = [], [], 0, []
-    for here, dirs, names in os.walk(root):
+    for here, dirs, names in walk(root, SKIP):
         rel = here[len(root):].strip("\\/").replace("\\", "/")
         if rel and (".git" in dirs or ".git" in names):
             nested.append(rel)
-        dirs[:] = [d for d in dirs if d not in SKIP and not is_link(os.path.join(here, d))]
         for n in names:
             p = f"{rel}/{n}" if rel else n
             files.append(p)
@@ -99,7 +98,7 @@ def walk(root):
                 odd.append(p)
                 continue
             try:
-                newest = max(newest, os.stat(os.path.join(here, n)).st_mtime)
+                newest = max(newest, os.lstat(os.path.join(here, n)).st_mtime)
             except OSError:
                 pass
         if len(files) > MAX_FILES:
@@ -109,11 +108,13 @@ def walk(root):
 
 def scan(root):
     root = os.path.abspath(root)
-    files, nested, newest, odd, cut = walk(root)
-    top = sorted(os.listdir(root))
-    folders = [d for d in top if os.path.isdir(os.path.join(root, d)) and not d.startswith(".") and d not in SKIP]
-    loose = [f for f in top if os.path.isfile(os.path.join(root, f)) and not CONFIG.search(f)
-             and f not in START and f.lower() != "readme.md"]
+    files, nested, newest, odd, cut = list_files(root)
+    _, folders, top = next(walk(root), (root, [], []))
+    folders = [d for d in folders if not d.startswith(".") and d not in SKIP]
+    # Pages in the root of a plain HTML site are public addresses, so they belong there.
+    site = "index.html" in top
+    loose = [f for f in top if not CONFIG.search(f) and f not in START and f.lower() != "readme.md"
+             and not (site and f.endswith(".html"))]
     name, text, used = load_start(root)
     readme = next((f for f in top if f.lower() == "readme.md"), None)
     body = text or (read(os.path.join(root, readme)) if readme and readable(root, os.path.join(root, readme)) else "")
@@ -123,13 +124,13 @@ def scan(root):
     status = [f for f in files if f.count("/") <= 2 and os.path.basename(f).lower() in STATUS]
     status_age = None
     if status and newest:
-        latest = max(os.stat(os.path.join(root, f)).st_mtime for f in status)
+        latest = max(os.lstat(os.path.join(root, f)).st_mtime for f in status)
         status_age = int((newest - latest) / 86400)
     sprawl = [f for f in files if SPRAWL.search(os.path.splitext(os.path.basename(f))[0])]
     clash = [k for k, n in Counter(f.lower() for f in files).items() if n > 1]
 
     # Version history. A folder merely inside someone else's repository does not count as its own.
-    g = {"own": os.path.exists(os.path.join(root, ".git"))}
+    g = {"own": os.path.lexists(os.path.join(root, ".git"))}
     if g["own"]:
         remotes = git(root, "remote", "-v")
         dirty = git(root, "status", "--porcelain", "--ignore-submodules=all")
@@ -182,7 +183,7 @@ def copy_line(g):
     if not g["own"]:
         return "NO version history"
     if g["remote"] is None or g["uncommitted"] is None:
-        return "git not read (error, or its settings can run programs)"
+        return "git not read (error, or settings not known to be safe)"
     parts = ["has a remote" if g["remote"] else "NO remote copy"]
     if g["uncommitted"]:
         parts.append(f"{g['uncommitted']} uncommitted")

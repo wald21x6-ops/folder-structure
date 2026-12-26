@@ -36,6 +36,8 @@ The scripts need Python 3.9 or newer and nothing else.
 - Move anything without your yes to that exact plan. If the plan changes, the approval stops working.
 - Overwrite files. Every move can be undone with one command, unless you edited the file since.
 - Use the network, or open your `.env` and key files.
+- Trust the project it checks. Links that lead outside are not followed, and git is skipped where a project's own
+  settings are not known to be harmless, because those can start programs.
 
 The score is a script matching text, so it can be wrong. The skill tells your agent to read the files before repeating it.
 

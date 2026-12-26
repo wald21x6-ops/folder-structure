@@ -31,6 +31,11 @@ project/
 - Shared code sits at the closest folder that covers everyone using it. Move it up when a second user appears, not before.
 - A plain HTML site with no build step may keep pages in the root: **those paths are the public web addresses.** Moving
   `about.html` breaks links and search results. Group the scripts, styles and images instead.
+- Using a generator (create-next-app, Astro)? Run it first, because it may refuse or overwrite a folder with files in it.
+  Then write the start file, keeping any agent notes the generator made.
+- If the host serves the project folder itself, the start file and notes go public with it. List `AGENTS.md`, `CLAUDE.md`,
+  notes folders and `.env*` in the host's ignore file. On Vercel that is `.vercelignore`; once it exists, `.gitignore` may
+  no longer apply to the upload, so repeat the key files there.
 - Start file must have: how to run it, how to check it, how it goes live, what must not be edited.
 
 ## Client work
