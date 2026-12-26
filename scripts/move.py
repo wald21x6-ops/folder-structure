@@ -13,12 +13,13 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
 import time
 
+from safety import bad_parts, contained, git, is_link, is_secret
+
 SKIP = {".git", "node_modules", ".next", "dist", "build", "__pycache__", ".venv", "venv", ".npm-cache"}
-FORBIDDEN = {".git", "node_modules", ".venv", "venv"}
+STORE = os.path.join(os.path.expanduser("~"), ".folder-structure", "undo")
 
 
 def die(msg):
@@ -47,10 +48,11 @@ def inside(root, rel):
     """Full path for a relative path, or None if it leaves the root, even through a link."""
     if not isinstance(rel, str) or not rel.strip() or os.path.isabs(rel) or os.path.splitdrive(rel)[0]:
         return None
+    if ".." in rel.replace("\\", "/").split("/"):
+        return None
     full = os.path.normpath(os.path.join(root, rel))
-    real_root, real = os.path.realpath(root), os.path.realpath(os.path.dirname(full))
-    ok = key(full).startswith(key(root) + os.sep) and (key(real) + os.sep).startswith(key(real_root) + os.sep)
-    return full if ok else None
+    parent = os.path.dirname(full)
+    return full if full != root and (key(parent) == key(root) or contained(root, parent)) else None
 
 
 def load(path):
@@ -66,14 +68,29 @@ def load(path):
     return root, plan.get("moves", []), plan.get("edits", [])
 
 
+def edit_hashes(root, moves, edits):
+    """What each file to be edited contains now, by its path after the moves."""
+    out = {}
+    for e in edits:
+        full = inside(root, e["file"])
+        out[key(full)] = sha(read(after_moves(root, moves, full)))
+    return out
+
+
 def code(root, moves, edits):
-    """Approval code: the plan plus the size and time of what it moves and the text it edits."""
-    state = []
+    """Approval code: the plan, everything it moves (every file in a folder) and the content it edits."""
+    state = [edit_hashes(root, moves, edits)]
     for m in moves:
         src = inside(root, m.get("from"))
         if src and os.path.lexists(src):
             st = os.lstat(src)
             state.append([m["from"], st.st_size, st.st_mtime_ns])
+            for h, ds, ns in os.walk(src):
+                ds.sort()
+                for n in sorted(ns) + [d for d in ds if is_link(os.path.join(h, d))]:
+                    st = os.lstat(os.path.join(h, n))
+                    state.append([os.path.relpath(os.path.join(h, n), root), st.st_size, st.st_mtime_ns])
+                ds[:] = [d for d in ds if not is_link(os.path.join(h, d))]
     return sha(json.dumps([root, moves, edits, state], sort_keys=True).encode())[:12]
 
 
@@ -98,12 +115,13 @@ def problems(root, moves, edits):
         if not src or not dst:
             out.append(f"{label}: must stay inside the project")
             continue
-        parts = {p.lower() for r in (m["from"], m["to"]) for p in r.replace("\\", "/").split("/")}
-        if parts & FORBIDDEN:
-            out.append(f"{label}: do not move git or installed packages")
+        why = bad_parts(root, m["from"]) or bad_parts(root, m["to"])
+        if why:
+            out.append(f"{label}: {why}")
+            continue
         if not os.path.lexists(src):
             out.append(f"{label}: source does not exist")
-        elif os.path.islink(src):
+        elif is_link(src):
             out.append(f"{label}: source is a link; handle it by hand")
         if os.path.lexists(dst):
             out.append(f"{label}: something is already there")
@@ -131,7 +149,11 @@ def problems(root, moves, edits):
             out.append(f"edit {e}: needs file, old and new inside the project")
             continue
         now = after_moves(root, moves, full)
-        if not os.path.isfile(now) or os.path.islink(now):
+        why = bad_parts(root, e["file"]) or bad_parts(root, os.path.relpath(now, root))
+        if why or is_secret(full) or is_secret(now) or not contained(root, now):
+            out.append(f"edit {e['file']}: {why or 'key files and links out of the project are never edited'}")
+            continue
+        if not os.path.isfile(now) or is_link(now):
             out.append(f"edit {e['file']}: no such file (use its new path)")
         elif e["old"].encode() not in read(now):
             out.append(f"edit {e['file']}: text not found: {e['old'][:60]}")
@@ -147,10 +169,10 @@ def mentions(root, moves):
                               os.path.basename(old).encode()}))
     hits = []
     for here, dirs, names in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in SKIP and not os.path.islink(os.path.join(here, d))]
+        dirs[:] = [d for d in dirs if d not in SKIP and not is_link(os.path.join(here, d))]
         for n in names:
             path = os.path.join(here, n)
-            if n.lower().startswith(".env") or n.lower().endswith((".pem", ".key")) or os.path.islink(path):
+            if is_link(path) or is_secret(path):
                 continue
             try:
                 if os.path.getsize(path) > 2_000_000:
@@ -177,13 +199,18 @@ def relative_links(root, moves):
             found = [(src, rb"[\"'(`]\.\.?/")]
         elif os.path.isdir(src):  # links between files inside the folder survive; ones leaving it may not
             found = [(os.path.join(h, n), rb"[\"'(`]\.\./") for h, d, ns in os.walk(src) for n in ns
-                     if not SKIP & set(h.replace("\\", "/").split("/"))]
+                     if contained(root, h) and not SKIP & set(h.replace("\\", "/").split("/"))]
         else:
             continue
         for path, pattern in found:
-            if os.path.basename(path).lower().startswith(".env") or os.path.getsize(path) > 2_000_000:
+            if is_link(path) or is_secret(path):
                 continue
-            data = read(path)
+            try:
+                if os.path.getsize(path) > 2_000_000:
+                    continue
+                data = read(path)
+            except OSError:
+                continue
             if b"\0" in data[:4000]:
                 continue
             for i, line in enumerate(data.split(b"\n"), 1):
@@ -202,7 +229,8 @@ def check(root, moves, edits):
     for m in moves:
         print(f"MOVE     {m['from']}  ->  {m['to']}   {m.get('why', '')}")
     for e in edits:
-        print(f"EDIT     {e['file']}: {e['old']!r} -> {e['new']!r}")
+        n = read(after_moves(root, moves, inside(root, e["file"]))).count(e["old"].encode())
+        print(f"EDIT     {e['file']} ({n} places): {e['old']!r} -> {e['new']!r}")
     hits = mentions(root, moves)
     for rel, i, old, line in hits[:200]:
         print(f"MENTION  {rel}:{i}  ({old})  {line}")
@@ -213,14 +241,11 @@ def check(root, moves, edits):
         print(f"INSIDE   {rel}:{i}  {line}")
     if len(links) > 200:
         print(f"INSIDE   ...and {len(links) - 200} more")
-    try:
-        r = subprocess.run(["git", "-C", root, "status", "--porcelain"], capture_output=True, text=True, timeout=25)
-        if r.returncode:
-            print("NOTE     no git history here; the undo file is the only way back")
-        elif r.stdout.strip():
-            print(f"NOTE     {len(r.stdout.splitlines())} uncommitted changes; find out whose before applying")
-    except (OSError, subprocess.TimeoutExpired):
-        print("NOTE     could not read git status")
+    dirty = git(root, "status", "--porcelain", "--ignore-submodules=all")
+    if dirty is None:
+        print("NOTE     no readable git history here; the undo file is the only way back")
+    elif dirty:
+        print(f"NOTE     {len(dirty.splitlines())} uncommitted changes; find out whose before applying")
     print(f"\nNothing changed. {len(moves)} moves, {len(edits)} edits, {len(hits)} mentions of old names, "
           f"{len(links)} relative links inside moved files.")
     print(f"Approval code, to use only after the person says yes: {code(root, moves, edits)}")
@@ -270,8 +295,9 @@ def apply(root, moves, edits, given):
         die("run check again: " + "; ".join(bad))
     if given != code(root, moves, edits):
         die("the plan or its files changed since it was checked. Run check and get approval again.")
+    expected = edit_hashes(root, moves, edits)
     stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{given}"
-    store = os.path.join(os.path.expanduser("~"), ".folder-structure", "undo", stamp)
+    store = os.path.join(STORE, stamp)
     os.makedirs(store)
     log = os.path.join(store, "undo.json")
     record = {"root": root, "moves": [], "edits": [], "made": []}
@@ -294,6 +320,8 @@ def apply(root, moves, edits, given):
         for n, e in enumerate(edits):
             path = inside(root, e["file"])
             before = read(path)
+            if sha(before) != expected.pop(key(path), sha(before)):  # first edit of each file
+                raise OSError(f"{path} changed after the check")
             after = before.replace(e["old"].encode(), e["new"].encode())
             backup = os.path.join(store, f"{n}.bak")
             write(backup, before)
@@ -307,6 +335,8 @@ def apply(root, moves, edits, given):
 
 
 def undo(path):
+    if not contained(STORE, path):
+        die(f"undo files are only accepted from {STORE}")
     with open(path, encoding="utf-8") as f:
         record = json.load(f)
     stuck = reverse(record["root"], record)

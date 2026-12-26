@@ -11,10 +11,11 @@ import argparse
 import json
 import os
 import re
-import subprocess
 import sys
 import time
 from collections import Counter
+
+from safety import SECRET, git, is_link, readable
 
 START = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", ".claude/CLAUDE.md", "SKILL.md"]
 STATUS = {"current.md", "status.md", "hot.md", "handoff.md", "state.md", "start_here.md"}
@@ -26,19 +27,9 @@ KNOWN = SKIP | {"src", "app", "public", "assets", "images", "img", "fonts", "tes
 CONFIG = re.compile(r"(^\.|\.(json|jsonc|toml|ya?ml|lock|ini|cfg|config\.[a-z]+|xml|ico|webmanifest)$|"
                     r"^(license|dockerfile|makefile|procfile|robots\.txt|requirements.*\.txt)$)", re.I)
 SPRAWL = re.compile(r"(?:[-_ .](?:final|copy|old|backup|bak|new)[-_ ]?(?:v?\d+)?|\(\d+\))$|%20", re.I)
-SECRET = re.compile(r"(^|/)(\.env(\.[\w-]+)*|[^/]+\.pem|id_rsa|id_ed25519|credentials\.json)$", re.I)
-SAFE_ENV = re.compile(r"\.(example|sample|template)$", re.I)
+SAFE_NAME = re.compile(r"\.(example|sample|template|pub)$", re.I)
 CODEISH = re.compile(r"`([^`\n]+)`|\]\(([^)\s]+)\)")
 MAX_FILES = 60000
-
-
-def git(root, *args):
-    try:
-        r = subprocess.run(["git", "-C", root, *args], capture_output=True, text=True, encoding="utf-8",
-                           errors="replace", timeout=25, env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"})
-        return r.stdout.strip() if r.returncode == 0 else None
-    except (OSError, subprocess.TimeoutExpired):
-        return None
 
 
 def read(path):
@@ -53,13 +44,13 @@ def load_start(root):
     """First start file, with @imports that stay inside the project followed one level."""
     for name in START:
         path = os.path.join(root, name)
-        if not os.path.isfile(path):
+        if not readable(root, path):
             continue
         text = read(path)
         used = [name]
         for ref in re.findall(r"^@(\S+)\s*$", text, re.M):
             target = os.path.normpath(os.path.join(os.path.dirname(path), ref))
-            if target.startswith(os.path.normpath(root) + os.sep) and os.path.isfile(target):
+            if readable(root, target):
                 text += "\n" + read(target)
                 used.append(ref)
         return name, text, used
@@ -83,7 +74,7 @@ def path_mentions(root, text, files):
             good.add(raw.rstrip("/"))
         elif f"/{raw.rstrip('/')}" + ("/" if raw.endswith("/") else "\n") in everything:
             continue  # real, but written relative to a subfolder
-        elif SECRET.search(raw) or raw.endswith(".env"):
+        elif SECRET.match(os.path.basename(raw)):
             continue  # key files are often absent on purpose
         elif "/" in raw and " " not in raw and re.search(r"(/|\.[a-z0-9]{1,5})$", raw, re.I):
             bad.add(raw)
@@ -100,7 +91,7 @@ def walk(root):
         rel = here[len(root):].strip("\\/").replace("\\", "/")
         if rel and (".git" in dirs or ".git" in names):
             nested.append(rel)
-        dirs[:] = [d for d in dirs if d not in SKIP and not os.path.islink(os.path.join(here, d))]
+        dirs[:] = [d for d in dirs if d not in SKIP and not is_link(os.path.join(here, d))]
         for n in names:
             p = f"{rel}/{n}" if rel else n
             files.append(p)
@@ -125,7 +116,7 @@ def scan(root):
              and f not in START and f.lower() != "readme.md"]
     name, text, used = load_start(root)
     readme = next((f for f in top if f.lower() == "readme.md"), None)
-    body = text or (read(os.path.join(root, readme)) if readme else "")
+    body = text or (read(os.path.join(root, readme)) if readme and readable(root, os.path.join(root, readme)) else "")
     good, bad = path_mentions(root, body, files)
     lines = sum(1 for l in text.splitlines() if l.strip())
     unexplained = [d for d in folders if d.lower() not in KNOWN and d.lower() not in body.lower()]
@@ -141,7 +132,7 @@ def scan(root):
     g = {"own": os.path.exists(os.path.join(root, ".git"))}
     if g["own"]:
         remotes = git(root, "remote", "-v")
-        dirty = git(root, "status", "--porcelain")
+        dirty = git(root, "status", "--porcelain", "--ignore-submodules=all")
         g["remote"] = None if remotes is None else bool(remotes)
         g["uncommitted"] = None if dirty is None else len(dirty.splitlines())
         g["last_commit"] = git(root, "log", "-1", "--format=%cs")
@@ -150,7 +141,7 @@ def scan(root):
         trees = git(root, "worktree", "list", "--porcelain") or ""
         g["worktrees"] = max(0, trees.count("worktree ") - 1)
     tracked = (git(root, "ls-files") or "").splitlines() if g["own"] else []
-    secrets = [f for f in tracked if SECRET.search(f) and not SAFE_ENV.search(f)]
+    secrets = [f for f in tracked if SECRET.match(os.path.basename(f)) and not SAFE_NAME.search(f)]
 
     # One-off jobs with a handful of files do not need a status note.
     small = len(files) <= 12
@@ -191,7 +182,7 @@ def copy_line(g):
     if not g["own"]:
         return "NO version history"
     if g["remote"] is None or g["uncommitted"] is None:
-        return "could not read git"
+        return "git not read (error, or its settings can run programs)"
     parts = ["has a remote" if g["remote"] else "NO remote copy"]
     if g["uncommitted"]:
         parts.append(f"{g['uncommitted']} uncommitted")
@@ -213,7 +204,7 @@ def main():
     roots = [a.path]
     if a.all:
         roots = [e.path for e in sorted(os.scandir(a.path), key=lambda e: e.name.lower())
-                 if e.is_dir(follow_symlinks=False) and not e.name.startswith((".", "_"))]
+                 if e.is_dir(follow_symlinks=False) and not is_link(e.path) and not e.name.startswith((".", "_"))]
     results = [scan(r) for r in roots]
     if a.json:
         print(json.dumps(results, indent=1, ensure_ascii=False))

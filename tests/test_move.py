@@ -123,5 +123,90 @@ class T(unittest.TestCase):
         self.assertEqual(self.snap(), now)
 
 
+    # --- a hostile project must not get anything past the scripts ---
+
+    def git_(self, *args):
+        subprocess.run(["git", "-C", self.root, *args], check=True, capture_output=True,
+                       stdin=subprocess.DEVNULL, timeout=20)
+
+    def test_repo_settings_cannot_run_programs(self):
+        flag = os.path.join(self.t.name, "ran").replace("\\", "/")
+        for setting, tail in (("core.fsmonitor", ""), ("filter.x.clean", "; cat")):
+            with self.subTest(setting):
+                self.git_("init", "-q")
+                self.put(".gitattributes", "* filter=x")
+                self.git_("add", "AGENTS.md")
+                self.put("AGENTS.md", "see `notes.md`!\r\n")
+                self.git_("config", setting, f"sh -c 'echo x > \"{flag}\"{tail}'")
+                subprocess.run(["git", "-C", self.root, "status"], capture_output=True,
+                               stdin=subprocess.DEVNULL, timeout=20)
+                self.assertTrue(os.path.exists(flag), "the trap itself does not work, so this proves nothing")
+                os.remove(flag)
+                rc, out = self.run_(SCAN, self.root)
+                self.assertEqual(rc, 0, out)
+                self.assertIn("git not read", out)
+                self.code(self.plan([("notes.md", "n2.md")]))
+                self.assertFalse(os.path.exists(flag))
+                self.git_("config", "--unset", setting)
+
+    def test_import_cannot_read_key_files(self):
+        self.put("AGENTS.md", "@.env\n@x.key")
+        self.put(".env", "`a/leak.js`")
+        self.put("x.key", "`a/leak2.js`")
+        self.assertNotIn("leak", self.run_(SCAN, self.root)[1])
+
+    def test_links_out_of_the_project_are_not_read(self):
+        outside, link = os.path.join(self.t.name, "outside"), os.path.join(self.root, "link")
+        os.mkdir(outside)
+        with open(os.path.join(outside, "x.md"), "w") as f:
+            f.write("`a/leak.js` notes.md")
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(outside, link)
+        else:
+            os.symlink(outside, link)
+        self.assertTrue(os.path.isfile(os.path.join(link, "x.md")))
+        self.put("AGENTS.md", "@link/x.md")
+        self.assertNotIn("leak", self.run_(SCAN, self.root)[1])
+        self.assertNotIn("leak", self.code(self.plan([("notes.md", "n2.md")]))[1])
+        edit = self.plan([], [{"file": "link/x.md", "old": "notes", "new": "z"}])
+        self.assertNotEqual(self.run_(MOVE, "check", edit)[0], 0)
+        self.assertNotEqual(self.run_(MOVE, "check", self.plan([("notes.md", "link/n.md")]))[0], 0)
+        (os.rmdir if os.name == "nt" else os.unlink)(link)
+
+    def test_key_files_are_not_shown_or_edited(self):
+        for name in (".env.local", "x.pem", "id_rsa", "credentials.json"):
+            self.put(f"a/{name}", "SECRETVALUE notes.md '../x'")
+        _, out = self.code(self.plan([("notes.md", "n2.md"), ("a", "b")]))
+        self.assertNotIn("SECRETVALUE", out)
+        for name in ("a/.env.local", "a/id_rsa"):
+            p = self.plan([], [{"file": name, "old": "SECRETVALUE", "new": "x"}])
+            self.assertNotEqual(self.run_(MOVE, "check", p)[0], 0)
+
+    def test_git_internals_and_name_tricks_are_blocked(self):
+        self.put(".git/config", "x")
+        p = self.plan([], [{"file": ".git/config", "old": "x", "new": "y"}])
+        self.assertNotEqual(self.run_(MOVE, "check", p)[0], 0)
+        for to in (".git./hooks/x", ".git /x", "GIT~1/hooks/x", ".git::$INDEX_ALLOCATION/x", "a/../../out.md"):
+            self.assertNotEqual(self.run_(MOVE, "check", self.plan([("notes.md", to)]))[0], 0, to)
+
+    def test_approval_covers_edited_and_nested_files(self):
+        p = self.good()
+        for rel, text in (("AGENTS.md", "see `notes.md` and more"), ("a/one.txt", "changed"), ("a/new.txt", "n")):
+            c, _ = self.code(p)
+            self.put(rel, text)
+            now = self.snap()
+            self.assertNotEqual(self.run_(MOVE, "apply", p, "--approve", c)[0], 0, rel)
+            self.assertEqual(self.snap(), now)
+
+    def test_undo_only_accepts_its_own_files(self):
+        fake = os.path.join(self.t.name, "undo.json")
+        with open(fake, "w") as f:
+            json.dump({"root": self.root, "moves": [{"from": os.path.join(self.t.name, "x"),
+                       "to": os.path.join(self.root, "notes.md")}], "edits": [], "made": []}, f)
+        self.assertNotEqual(self.run_(MOVE, "undo", fake)[0], 0)
+        self.assertEqual(self.snap(), self.before)
+
+
 if __name__ == "__main__":
     unittest.main()
