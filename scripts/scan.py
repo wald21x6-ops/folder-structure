@@ -15,7 +15,7 @@ import sys
 import time
 from collections import Counter
 
-from safety import SECRET, contained, git, is_link, readable, walk
+from safety import SECRET, git, is_link, readable, resolve, walk
 
 START = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", ".claude/CLAUDE.md", "SKILL.md"]
 STATUS = {"current.md", "status.md", "hot.md", "handoff.md", "state.md", "start_here.md"}
@@ -43,14 +43,14 @@ def read(path):
 def load_start(root):
     """First start file, with @imports that stay inside the project followed one level."""
     for name in START:
-        path = os.path.join(root, name)
-        if not readable(root, path):
+        path = readable(root, name)
+        if not path:
             continue
         text = read(path)
         used = [name]
         for ref in re.findall(r"^@(\S+)\s*$", text, re.M):
-            target = os.path.normpath(os.path.join(os.path.dirname(path), ref))
-            if readable(root, target):
+            target = readable(root, os.path.join(os.path.dirname(path), ref))
+            if target:
                 text += "\n" + read(target)
                 used.append(ref)
         return name, text, used
@@ -70,7 +70,7 @@ def path_mentions(root, text, files):
         if (not raw or raw.startswith(("http", "mailto:", "/", "~", "@", "-", "$", "#", "../"))
                 or re.match(r"^[A-Za-z]:", raw) or re.search(r"[<>{}*|=;,()\"']|\.\.\.|YYYY", raw)):
             continue
-        if contained(root, raw) and os.path.exists(os.path.join(root, raw)):
+        if os.path.exists(resolve(root, raw) or ""):
             good.add(raw.rstrip("/"))
         elif f"/{raw.rstrip('/')}" + ("/" if raw.endswith("/") else "\n") in everything:
             continue  # real, but written relative to a subfolder
@@ -80,7 +80,7 @@ def path_mentions(root, text, files):
             bad.add(raw)
     # Paths also get written without backticks: "read docs/current.md first".
     for raw in re.findall(r"(?<![\w/.`(-])((?:[\w-]+/)*[\w-]+\.[a-z]{1,5})\b", text):
-        if contained(root, raw) and os.path.isfile(os.path.join(root, raw)):
+        if os.path.isfile(resolve(root, raw) or ""):
             good.add(raw)
     return good, bad
 
@@ -117,7 +117,7 @@ def scan(root):
              and not (site and f.endswith(".html"))]
     name, text, used = load_start(root)
     readme = next((f for f in top if f.lower() == "readme.md"), None)
-    body = text or (read(os.path.join(root, readme)) if readme and readable(root, os.path.join(root, readme)) else "")
+    body = text or read((readme and readable(root, readme)) or "")
     good, bad = path_mentions(root, body, files)
     lines = sum(1 for l in text.splitlines() if l.strip())
     unexplained = [d for d in folders if d.lower() not in KNOWN and d.lower() not in body.lower()]

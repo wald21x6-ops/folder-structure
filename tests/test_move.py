@@ -1,5 +1,5 @@
 """python tests/test_move.py   Runs move.py and scan.py on throwaway folders."""
-import json, os, re, subprocess, sys, tempfile, unittest
+import json, os, re, shutil, subprocess, sys, tempfile, unittest
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -11,6 +11,7 @@ import safety
 
 class T(unittest.TestCase):
     def setUp(self):
+        safety._local_repo.cache_clear()
         self.t = tempfile.TemporaryDirectory()
         self.home = os.path.join(self.t.name, "home")
         self.root = os.path.join(self.t.name, "my project")
@@ -169,6 +170,7 @@ class T(unittest.TestCase):
             with open(config, "w", encoding="utf-8") as f:
                 f.write(clean)
             self.assertIsNotNone(safety.git(self.root, "status", "--porcelain"))
+        safety._local_repo.cache_clear()
         self.put(".git/objects/info/alternates", "//192.0.2.1/share")
         self.assertIsNone(safety.git(self.root, "status"))
 
@@ -178,6 +180,7 @@ class T(unittest.TestCase):
                 mock.patch.multiple(safety.os.path, isfile=boom, realpath=boom, islink=boom):
             for ref in ("//192.0.2.1/s/x.md", "\\\\192.0.2.1\\s\\x.md", "../x.md", "/x.md"):
                 self.assertFalse(safety.readable(self.root, os.path.join(self.root, ref)), ref)
+        safety._local_repo.cache_clear()
         self.put(".git", "gitdir: //192.0.2.1/s")
         with mock.patch.object(safety.subprocess, "run", boom):
             self.assertIsNone(safety.git(self.root, "status"))
@@ -247,6 +250,62 @@ class T(unittest.TestCase):
                        "to": os.path.join(self.root, "notes.md")}], "edits": [], "made": []}, f)
         self.assertNotEqual(self.run_(MOVE, "undo", fake)[0], 0)
         self.assertEqual(self.snap(), self.before)
+
+    def test_undo_cannot_be_tricked_by_a_relative_name(self):
+        """The name is judged from where the command runs, not from the undo store."""
+        self.put("undo.json", json.dumps({"root": self.root, "edits": [], "made": [], "moves": [
+            {"from": os.path.join(self.t.name, "x"), "to": os.path.join(self.root, "notes.md")}]}))
+        env = {**os.environ, "HOME": self.home, "USERPROFILE": self.home}
+        for name in ("undo.json", "./undo.json"):
+            r = subprocess.run([sys.executable, os.path.abspath(MOVE), "undo", name], cwd=self.root, env=env,
+                               capture_output=True, text=True)
+            self.assertIn("only accepted", r.stdout + r.stderr)
+        self.assertFalse(os.path.lexists(os.path.join(self.t.name, "x")))
+
+    def test_links_are_followed_one_step_at_a_time(self):
+        """a/in -> deep/er, a/up -> in/../../..: read as text that stays inside, really it leaves."""
+        links = {os.path.join("a", "in"): os.path.join("deep", "er"), os.path.join("a", "ok"): os.path.join("..", "b"),
+                 os.path.join("a", "up"): os.path.join("..", "in2", "..", "..", "x"), "in2": "b",
+                 "net": "//192.0.2.1/share"}
+        root = os.path.abspath(self.root)
+        full = {os.path.normcase(os.path.join(root, k)): v for k, v in links.items()}
+        with mock.patch.object(safety, "is_link", lambda p: os.path.normcase(p) in full), \
+                mock.patch.object(safety.os, "readlink", lambda p: full[os.path.normcase(p)]):
+            self.assertEqual(safety.resolve(root, "a/in/f"), os.path.join(root, "a", "deep", "er", "f"))
+            self.assertEqual(safety.resolve(root, "a/ok/f"), os.path.join(root, "b", "f"))
+            self.assertIsNone(safety.resolve(root, "a/up/f"))
+            self.assertIsNone(safety.resolve(root, "net/f"))
+            self.assertIsNone(safety.resolve(root, "a/ok/../../f"))
+
+    def test_git_is_not_used_when_any_repository_file_points_at_the_network(self):
+        net = "//192.0.2.1/share"
+        self.git_("init", "-q")
+        cases = [(".git/worktrees/w/gitdir", net + "/.git"), (".git/commondir", net), ("sub/.git", "gitdir: " + net),
+                 ("sub/.git/commondir", net), ("sub/.git/worktrees/w/gitdir", net)]
+        real = subprocess.run
+        for rel, text in cases:
+            safety._local_repo.cache_clear()
+            self.assertIsNotNone(safety.git(self.root, "status", "--porcelain"))
+            self.put(rel, text)
+            safety._local_repo.cache_clear()
+            with mock.patch.object(safety.subprocess, "run", side_effect=AssertionError(rel)):
+                self.assertIsNone(safety.git(self.root, "status"), rel)
+            top = os.path.join(self.root, *rel.split("/")[:2])
+            shutil.rmtree(top) if os.path.isdir(top) else os.remove(top)
+        self.assertIs(real, subprocess.run)
+
+    def test_git_is_not_used_when_its_folder_holds_a_link(self):
+        self.git_("init", "-q")
+        out = os.path.join(self.t.name, "out")
+        os.makedirs(out)
+        link = os.path.join(self.root, ".git", "objects", "zz")
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", link, out], check=True, capture_output=True)
+        else:
+            os.symlink(out, link)
+        safety._local_repo.cache_clear()
+        self.assertIsNone(safety.git(self.root, "status"))
+        os.rmdir(link) if os.name == "nt" else os.remove(link)
 
 
 if __name__ == "__main__":

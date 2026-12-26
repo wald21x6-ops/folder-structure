@@ -16,7 +16,7 @@ import re
 import sys
 import time
 
-from safety import bad_parts, contained, git, is_link, is_secret, walk
+from safety import bad_parts, contained, git, is_link, is_secret, resolve, walk
 
 SKIP = {".git", "node_modules", ".next", "dist", "build", "__pycache__", ".venv", "venv", ".npm-cache"}
 STORE = os.path.join(os.path.expanduser("~"), ".folder-structure", "undo")
@@ -52,7 +52,8 @@ def inside(root, rel):
         return None
     full = os.path.normpath(os.path.join(root, rel))
     parent = os.path.dirname(full)
-    return full if full != root and (key(parent) == key(root) or contained(root, parent)) else None
+    # Folders reached through a link are refused, so the path checked is always the path used.
+    return full if full != root and key(resolve(root, parent) or "") == key(parent) else None
 
 
 def load(path):
@@ -331,7 +332,8 @@ def apply(root, moves, edits, given):
 
 
 def undo(path):
-    if not contained(STORE, path):
+    path = resolve(STORE, os.path.abspath(path))
+    if not path:
         die(f"undo files are only accepted from {STORE}")
     with open(path, encoding="utf-8") as f:
         record = json.load(f)

@@ -1,4 +1,5 @@
 """Shared guards. A project being checked may be someone else's, so nothing in it is trusted."""
+import functools
 import os
 import re
 import subprocess
@@ -31,30 +32,50 @@ def is_network(path):
 
 
 def resolve(root, path):
-    """Where path leads if it and every link on the way stay inside root, else None.
-    Each step is compared as text before the disk is touched, so nothing outside is ever contacted."""
+    """Where path really leads, or None if any step leaves root. Open what this returns, not the original.
+    Links are taken one step at a time and compared as text, so nothing outside is ever contacted."""
     root = os.path.abspath(root)
     base = os.path.normcase(root).rstrip(os.sep) + os.sep
-    path = os.path.normpath(os.path.join(root, path))
-    for _ in range(20):
-        if not (os.path.normcase(path) + os.sep).startswith(base):
+
+    def steps(p):
+        return re.split(r"[\\/]" if os.name == "nt" else "/", p)
+
+    def below(p):
+        p = p.replace("/", os.sep) if os.name == "nt" else p
+        return steps(p[len(base):]) if (os.path.normcase(p) + os.sep).startswith(base) else None
+
+    todo, done, links = below(os.path.join(root, path)), [], 0
+    while todo:
+        part = todo.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not done:
+                return None
+            done.pop()
+            continue
+        here = os.path.join(root, *done, part)
+        if not is_link(here):
+            done.append(part)
+            continue
+        links += 1
+        try:
+            target = os.readlink(here)
+        except OSError:
             return None
-        here, rest = root, [p for p in path[len(root):].split(os.sep) if p]
-        for i, part in enumerate(rest):
-            here = os.path.join(here, part)
-            if is_link(here):
-                try:
-                    target = os.readlink(here)
-                except OSError:
-                    return None
-                if is_network(target):
-                    return None
-                target = re.sub(r"^\\\\\?\\", "", target)
-                path = os.path.normpath(os.path.join(os.path.dirname(here), target, *rest[i + 1:]))
-                break
+        if links > 20 or is_network(target):
+            return None
+        target = re.sub(r"^\\\\\?\\", "", target)
+        if os.path.isabs(target):
+            more = below(target)
+            if more is None:
+                return None
+            done, todo = [], more + todo
+        elif os.path.splitdrive(target)[0] or target[:1] in ("/", os.sep):
+            return None
         else:
-            return path
-    return None
+            todo = steps(target) + todo
+    return None if todo is None else os.path.join(root, *done)
 
 
 def contained(root, path):
@@ -67,9 +88,9 @@ def is_secret(path):
 
 
 def readable(root, path):
-    """Safe to open: a normal file inside the project that is not a key file."""
+    """The real path of a normal file inside the project that is not a key file, else None. Open that path."""
     real = resolve(root, path)
-    return bool(real) and not is_secret(path) and not is_secret(real) and os.path.isfile(real)
+    return real if real and not is_secret(path) and not is_secret(real) and os.path.isfile(real) else None
 
 
 def bad_parts(root, rel):
@@ -120,35 +141,90 @@ def find_git(root):
     return None
 
 
-def _local_repo(root):
-    """False if the repository's own files point git at a network path or a borrowed object store."""
-    def first_line(path):
-        try:
-            with open(path, encoding="utf-8", errors="replace") as f:
-                return f.readline(4096).strip()
-        except OSError:
-            return ""
+def _first_line(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.readline(4096).strip()
+    except OSError:
+        return ""
 
-    folder = os.path.join(os.path.abspath(root), ".git")
-    if is_link(folder):
+
+def _plain(path):
+    """A local path with no link anywhere along it. Checked from the top down, so no link is ever passed through."""
+    if is_network(path):
         return False
-    if not os.path.lexists(folder):
-        return True  # inside a larger repository, which is the person's own
-    if os.path.isfile(folder):  # a worktree: a one-line file naming the real folder
-        target = first_line(folder)
-        if not target.startswith("gitdir:") or is_network(target[7:].strip()):
+    here, rest = os.path.splitdrive(path if os.path.isabs(path) else os.path.join(os.getcwd(), path))
+    here += os.sep
+    for part in re.split(r"[\\/]" if os.name == "nt" else "/", rest):
+        if part == "..":
+            here = os.path.dirname(here)
+        elif part not in ("", "."):
+            here = os.path.join(here, part)
+            if is_link(here):
+                return False
+    return True
+
+
+def _entries(top):
+    """(folder, name, is a folder, is a link) for everything under top. Links are not followed."""
+    todo = [top]
+    while todo:
+        here = todo.pop()
+        try:
+            with os.scandir(here) as found:
+                for e in found:
+                    link = e.is_symlink() or (os.name == "nt" and
+                                              e.stat(follow_symlinks=False).st_reparse_tag == 0xA0000003)
+                    folder = not link and e.is_dir(follow_symlinks=False)
+                    if folder:
+                        todo.append(e.path)
+                    yield here, e.name, folder, link
+        except OSError:
+            continue
+
+
+def _plain_repo(folder, seen):
+    """False if a git folder has links in it, or files that send git to a network path or a borrowed store."""
+    if not _plain(folder):
+        return False
+    folder = os.path.abspath(folder)
+    if os.path.normcase(folder) in seen:
+        return True
+    seen.add(os.path.normcase(folder))
+    for here, name, _, link in _entries(folder):
+        if link:
             return False
-        folder = os.path.normpath(os.path.join(os.path.abspath(root), target[7:].strip()))
-    for name in ("config", "commondir", "objects", "refs", "HEAD", "index"):
-        if is_link(os.path.join(folder, name)):
+        if name == "alternates" and os.path.basename(here) == "info":
             return False
-    common = first_line(os.path.join(folder, "commondir"))
-    if common:
-        if is_network(common):
+        if name in ("commondir", "gitdir"):
+            target = _first_line(os.path.join(here, name))
+            if is_network(target) or not _plain(os.path.join(here, target)):
+                return False
+            if name == "commondir" and not _plain_repo(os.path.join(here, target), seen):
+                return False
+    return True
+
+
+@functools.lru_cache(maxsize=None)
+def _local_repo(root):
+    """Git also looks into repositories nested in the project, so every .git in it is checked, not only the first."""
+    seen = set()
+    for here, name, folder, link in _entries(os.path.abspath(root)):
+        if name.lower() != ".git":
+            continue
+        path = os.path.join(here, name)
+        if link:
             return False
-        folder = os.path.normpath(os.path.join(folder, common))
-    info = os.path.join(folder, "objects", "info")
-    return not is_link(info) and not os.path.lexists(os.path.join(info, "alternates"))
+        if not folder:  # a one-line file naming the real folder
+            line = _first_line(path)
+            if not line.startswith("gitdir:"):
+                return False
+            if is_network(line[7:].strip()):
+                return False
+            path = os.path.join(here, line[7:].strip())
+        if not _plain_repo(path, seen):
+            return False
+    return True
 
 
 def git(root, *args):
